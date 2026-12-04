@@ -14,7 +14,8 @@ from app.worker.coordination.inbox import start_inbox_watcher
 from app.worker.coordination.ops import WorkerOpsWindows, build_ops_snapshot, record_window_event
 from app.worker.finalization import finalize_job_error, finalize_job_terminal
 from app.worker.pending import poll_pending_jobs
-from app.worker.runtime import PendingWorkerJob
+from app.worker.runtime import PendingWorkerJob, _worker_status_owner
+from app.worker.status.io import _utc_iso, _write_status
 from app.worker.submit import handle_submit_result, refill_from_inbox, submit_worker_loop
 
 
@@ -139,6 +140,43 @@ def _stop_worker_runtime(runtime: _WorkerRuntime) -> None:
   runtime.inbox_watcher.close()
   runtime.submit_queue.put(None)
   runtime.submit_thread.join(timeout=1.0)
+
+
+def _recover_running_jobs_to_inbox(*, queue_root: QueueRoot) -> int:
+  if not queue_root.running.exists():
+    return 0
+  queue_root.inbox.mkdir(parents=True, exist_ok=True)
+  recovered = 0
+  for job_dir in sorted(p for p in queue_root.running.iterdir() if p.is_dir() and not p.name.startswith(".tmp_")):
+    dst = queue_root.inbox / job_dir.name
+    if dst.exists():
+      print(
+        f"worker_daemon startup_recovery_skip job_id={job_dir.name} reason=inbox_destination_exists",
+        flush=True,
+      )
+      continue
+    try:
+      _write_status(
+        job_dir / "status.json",
+        state="queued",
+        phase="queued",
+        status_owner=_worker_status_owner(),
+        asr_progress=0.0,
+        asr_phase="queued",
+        started_at=_utc_iso(),
+        finished_at="",
+        error="",
+        message="Recovered after ASR worker restart; queued for ASR retry",
+      )
+      job_dir.replace(dst)
+      recovered += 1
+      print(f"worker_daemon startup_recovered_running_job job_id={job_dir.name}", flush=True)
+    except Exception as e:
+      print(
+        f"worker_daemon startup_recovery_failed job_id={job_dir.name} exc={type(e).__name__}: {e}",
+        flush=True,
+      )
+  return recovered
 
 
 def _handle_submit_result_event(
@@ -272,6 +310,7 @@ def run_worker_loop(cfg: WorkerCoordinatorConfig) -> int:
   queue_root = cfg.queue_root
   for state_dir in (queue_root.inbox, queue_root.running, queue_root.done, queue_root.error):
     state_dir.mkdir(parents=True, exist_ok=True)
+  recovered_running_count = _recover_running_jobs_to_inbox(queue_root=queue_root)
 
   runtime = _start_worker_runtime(cfg=cfg)
   counters = _WorkerLoopCounters()
@@ -289,7 +328,8 @@ def run_worker_loop(cfg: WorkerCoordinatorConfig) -> int:
   inbox_dirty = True
   print(
     f"worker_daemon started queue={queue_root.name} "
-    f"base={queue_root.base} consumer_id={cfg.consumer_id} max_outstanding={cfg.max_outstanding}"
+    f"base={queue_root.base} consumer_id={cfg.consumer_id} "
+    f"max_outstanding={cfg.max_outstanding} recovered_running={int(recovered_running_count)}"
   )
   runtime.event_bus.put(WorkerEventType.TICK, {"reason": "startup"})
   try:

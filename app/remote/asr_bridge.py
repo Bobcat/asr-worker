@@ -316,30 +316,51 @@ def stream_remote_completions_forever(
   stop_event: threading.Event,
   on_event: Callable[[str, dict[str, Any]], None],
 ) -> None:
-  try:
-    for event in _client().iter_completions(
-      consumer_id=consumer_id,
-      since_seq=start_since_seq,
-      stop_event=stop_event,
-    ):
-      if isinstance(event, ASRCompletionEvent):
-        on_event("completion", _completion_event_payload(event))
-      elif isinstance(event, ASRCompletionFeedReset):
-        on_event(
-          "feed_reset",
-          {
-            "old_feed_id": str(event.old_feed_id),
-            "new_feed_id": str(event.new_feed_id),
-          },
+  current_since_seq = int(max(0, int(start_since_seq)))
+  retry_index = 0
+  while not stop_event.is_set():
+    try:
+      for event in _client().iter_completions(
+        consumer_id=consumer_id,
+        since_seq=current_since_seq,
+        stop_event=stop_event,
+      ):
+        retry_index = 0
+        if isinstance(event, ASRCompletionEvent):
+          current_since_seq = max(current_since_seq, int(event.seq))
+          on_event("completion", _completion_event_payload(event))
+        elif isinstance(event, ASRCompletionFeedReset):
+          current_since_seq = 0
+          on_event(
+            "feed_reset",
+            {
+              "old_feed_id": str(event.old_feed_id),
+              "new_feed_id": str(event.new_feed_id),
+            },
+          )
+    except ASRPoolError as e:
+      details = dict(e.details or {})
+      try:
+        current_since_seq = max(
+          current_since_seq,
+          int(details.get("since_seq") or current_since_seq),
         )
-  except ASRPoolError as e:
-    payload = {
-      "code": str(e.code),
-      "message": str(e.message),
-      "retryable": (bool(e.retryable) if e.retryable is not None else None),
-      "since_seq": int(max(0, int(start_since_seq))),
-    }
-    details = dict(e.details or {})
-    if details:
-      payload["details"] = details
-    on_event("stream_error", payload)
+      except Exception:
+        pass
+      payload = {
+        "code": str(e.code),
+        "message": str(e.message),
+        "retryable": (bool(e.retryable) if e.retryable is not None else None),
+        "since_seq": int(current_since_seq),
+      }
+      if details:
+        payload["details"] = details
+      on_event("stream_error", payload)
+    if stop_event.is_set():
+      break
+    base_delay_s = max(0.05, _retry_base_delay_s())
+    max_delay_s = max(base_delay_s, _retry_max_delay_s())
+    delay_s = min(max_delay_s, base_delay_s * (2 ** min(6, retry_index)))
+    retry_index += 1
+    if delay_s > 0.0:
+      stop_event.wait(timeout=float(delay_s))
