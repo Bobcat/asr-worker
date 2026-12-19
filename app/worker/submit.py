@@ -210,8 +210,10 @@ def handle_submit_result(*, payload: dict[str, Any], pending: dict[str, PendingW
   if lifecycle_state in {"completed", "failed", "cancelled"}:
     submit_lifecycle.setdefault("request_id", request_id)
     try:
-      finalize_job_terminal(pending=pending_job, event=submit_lifecycle)
-      print(f"Done {pending_job.job.job_id} state={lifecycle_state}")
+      if finalize_job_terminal(pending=pending_job, event=submit_lifecycle):
+        print(f"Done {pending_job.job.job_id} state={lifecycle_state}")
+      else:
+        pending[request_id] = pending_job
     except Exception as e:
       finalize_job_error(pending=pending_job, exc=e)
       print(f"Error {pending_job.job.job_id}: {e!r}")

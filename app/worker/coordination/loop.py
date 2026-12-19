@@ -156,7 +156,13 @@ def _recover_running_jobs_to_inbox(*, queue_root: QueueRoot) -> int:
       )
       continue
     try:
-      cleanup_interrupted_downloads(job_dir)
+      try:
+        cleanup_interrupted_downloads(job_dir)
+      except OSError as exc:
+        print(
+          f"worker_daemon startup_download_cleanup_failed job_id={job_dir.name} exc={type(exc).__name__}",
+          flush=True,
+        )
       _write_status(
         job_dir / "status.json",
         state="queued",
@@ -217,17 +223,19 @@ def _handle_completion_event(
   if not rid:
     return False
   counters.completions_seen += 1
-  pending_job = pending.pop(rid, None)
+  pending_job = pending.get(rid)
   if pending_job is None:
     return False
-  counters.completions_matched += 1
-  record_window_event(windows.completions_ts, time.monotonic(), window_s=window_s)
   try:
-    finalize_job_terminal(pending=pending_job, event=event)
+    if not finalize_job_terminal(pending=pending_job, event=event):
+      return False
     print(f"Done {pending_job.job.job_id} state={str(event.get('state') or '')}")
   except Exception as e:
     finalize_job_error(pending=pending_job, exc=e)
     print(f"Error {pending_job.job.job_id}: {e!r}")
+  del pending[rid]
+  counters.completions_matched += 1
+  record_window_event(windows.completions_ts, time.monotonic(), window_s=window_s)
   return True
 
 

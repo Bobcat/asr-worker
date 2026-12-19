@@ -11,6 +11,8 @@ from asr_pool_api import ASRPoolError
 
 from app.queue.fs import _queue_root_from_base, job_paths_from_dir
 from app.remote.asr_bridge import fetch_remote_pending_status
+from app.worker.coordination import loop
+from app.worker.coordination.events import WorkerEventBus, WorkerEventType
 from app.worker.coordination.loop import (
   _handle_completion_event,
   _recover_running_jobs_to_inbox,
@@ -157,3 +159,82 @@ class DeliveryTests(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "conflicts"):
       _prepare_worker_job_for_submit(pending=self.task, consumer_id="worker")
     self.assertEqual(self.input.read_bytes(), b"playable")
+
+  @staticmethod
+  def download_ok(*, dst_path, **_):
+    dst_path.write_text("recovered")
+    return dst_path
+
+  def test_incomplete_poll_waits_for_stream_and_preserves_input(self):
+    for response in (None, {}):
+      self.assertEqual(self.poll([{"state": "completed", "request_id": "job", "response": response}]), [])
+    self.assertIs(self.pending["job"], self.task)
+    self.client.download_srt.assert_not_called()
+    self.client.download_srt.side_effect = self.download_ok
+    self.assertTrue(self.deliver(self.complete))
+    self.assertEqual((self.queue.done / "job/snippet/audio.mp3").read_bytes(), b"playable")
+
+  def test_outage_then_next_poll_downloads_once_without_resubmitting(self):
+    self.client.download_srt.side_effect = ASRPoolError(code="IO", message="retry", retryable=True)
+    with patch("app.remote.asr_bridge.time.sleep"), patch("app.remote.asr_bridge._retry_attempts", return_value=3):
+      self.assertFalse(self.deliver(self.complete))
+    self.assertEqual(self.client.download_srt.call_count, 3)
+    self.assertIs(self.pending["job"], self.task)
+    self.assertTrue(self.input.exists())
+    self.assertFalse(list(self.job.dir.glob(".asr-download-*")))
+    self.assertFalse(self.queue.error.exists())
+    self.assertEqual(self.poll(None), [])
+    self.client.download_srt.side_effect = self.download_ok
+    self.assertTrue(self.deliver(self.poll([self.complete])[0]))
+    self.assertFalse(self.deliver(self.complete))
+    self.assertEqual(self.client.download_srt.call_count, 4)
+    self.client.submit_audio.assert_not_called()
+    self.assertEqual((self.queue.done / "job/whisperx/audio.srt").read_text(), "recovered")
+
+  def test_retryable_download_on_idempotent_submit_waits_until_confirmed_expiry(self):
+    self.client.download_srt.side_effect = ASRPoolError(code="DOWN", message="down", details={"http_status": 503})
+    self.pending.clear()
+    payload = {"pending": self.task, "submit": {"request_id": "job", "submit_lifecycle": self.complete}}
+    with patch("app.remote.asr_bridge.time.sleep"):
+      self.assertTrue(handle_submit_result(payload=payload, pending=self.pending))
+    self.assertIs(self.pending["job"], self.task)
+    self.assertEqual(self.poll([]), [])
+    self.assertTrue(self.deliver(self.poll([])[0]))
+    self.assertFalse(self.pending)
+    status = json.loads((self.queue.error / "job/status.json").read_text())
+    self.assertIn("ASR_RESULT_UNAVAILABLE", status["error"])
+
+  def test_scratch_permission_error_does_not_block_safe_requeue(self):
+    with patch.object(loop, "cleanup_interrupted_downloads", side_effect=PermissionError("sensitive path")), \
+            patch("builtins.print") as log:
+      self.assertEqual(_recover_running_jobs_to_inbox(queue_root=self.queue), 1)
+    self.assertIn("startup_download_cleanup_failed", str(log.call_args_list))
+    self.assertNotIn("sensitive path", str(log.call_args_list))
+    self.assertTrue((self.queue.inbox / "job/snippet/audio.mp3").exists())
+
+  def test_recovery_never_writes_through_symlinked_job(self):
+    external = self.queue.base / "external"
+    self.job.dir.rename(external)
+    self.job.dir.symlink_to(external, target_is_directory=True)
+    self.assertEqual(_recover_running_jobs_to_inbox(queue_root=self.queue), 0)
+    self.assertEqual((external / "status.json").read_text(), "{}")
+    self.assertFalse((self.queue.inbox / "job").exists())
+
+  def test_feed_reset_polls_immediately_even_after_transport_error(self):
+    cfg = loop.WorkerCoordinatorConfig(
+      queue_root=self.queue, consumer_id="worker", max_outstanding=1, inbox_debounce_ms=1,
+      tick_interval_s=0.1, metrics_log_interval_s=60, pending_status_poll_s=600, ops_enabled=False,
+      ops_host="127.0.0.1", ops_port=0, ops_window_s=60, ops_running_stuck_threshold_s=60,
+    )
+    bus = WorkerEventBus()
+    bus.put(WorkerEventType.SUBMIT_RESULT, {"pending": self.task, "submit": {"request_id": "job"}})
+    bus.put(WorkerEventType.FEED_RESET, {"old_feed_id": "old", "new_feed_id": "new"})
+    bus.put(WorkerEventType.SHUTDOWN)
+    self.client.download_srt.side_effect = self.download_ok
+    with patch.object(loop, "_start_worker_runtime", return_value=Mock(event_bus=bus)), \
+            patch.object(loop, "_stop_worker_runtime"), patch.object(loop, "_recover_running_jobs_to_inbox", return_value=0), \
+            patch("app.worker.pending.fetch_remote_pending_status", side_effect=[None, [self.complete]]) as fetch:
+      self.assertEqual(loop.run_worker_loop(cfg), 0)
+    self.assertEqual(fetch.call_count, 2)
+    self.client.download_srt.assert_called_once()
+    self.assertTrue((self.queue.done / "job/whisperx/audio.srt").is_file())

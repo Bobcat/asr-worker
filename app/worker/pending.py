@@ -136,7 +136,11 @@ def poll_pending_jobs(
             })
           continue
         job.missing_status_polls = 0
-        if _is_asr_terminal_state(row.get("state")):
+        state = str(row.get("state") or "").strip().lower()
+        if state == "completed" and not row.get("response"):
+          # A status without a result cannot replace the completion event.
+          continue
+        if _is_asr_terminal_state(state):
           terminal.append(row)
         elif job.features.get("track_pending_status", False):
           try:

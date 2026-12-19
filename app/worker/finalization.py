@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from app.config import get_str
 from app.queue.fs import finish_job
-from app.remote.asr_bridge import download_remote_request_srt_to_path
+from app.remote.asr_bridge import RetryableSrtDownloadError, download_remote_request_srt_to_path
 from app.worker.progress.tracker import _format_timings_text
 from app.worker.status.io import _utc_iso, _write_status
 from app.worker.status.metadata import _extended_runtime_meta_patch
@@ -69,7 +69,8 @@ def finalize_job_terminal(
   *,
   pending: Any,
   event: dict[str, Any],
-) -> None:
+) -> bool:
+  """Return False if the worker must keep this job pending for another download."""
   terminal_state = str((event or {}).get("state") or "").strip().lower()
   job = pending.job
   if terminal_state in {"failed", "cancelled"}:
@@ -92,7 +93,7 @@ def finalize_job_terminal(
       patch["asr_state"] = terminal_state
     _write_status(job.status_path, **patch)
     finish_job(job, ok=False)
-    return
+    return True
   if terminal_state != "completed":
     raise RuntimeError(f"Unsupported terminal state: {terminal_state or 'unknown'}")
 
@@ -106,6 +107,8 @@ def finalize_job_terminal(
       raise RuntimeError("Missing outputs.srt_relpath while download_srt=true")
     try:
       srt_path = _download_srt(job.dir, pending.request_id, pending.srt_output_path)
+    except RetryableSrtDownloadError:
+      return False
     except Exception as e:
       raise RuntimeError(f"Failed to fetch SRT artifact from ASR pool: {e!r}") from e
 
@@ -169,6 +172,7 @@ def finalize_job_terminal(
     ))
   _write_status(job.status_path, **patch)
   finish_job(job, ok=True)
+  return True
 
 
 def finalize_job_error(*, pending: Any, exc: Exception) -> None:

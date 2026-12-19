@@ -288,6 +288,10 @@ def fetch_remote_pending_status(
   return [row.to_dict() for row in rows]
 
 
+class RetryableSrtDownloadError(RuntimeError):
+  """The next successful pool status poll can retry this download."""
+
+
 def download_remote_request_srt_to_path(
   *,
   request_id: str,
@@ -303,8 +307,10 @@ def download_remote_request_srt_to_path(
     except ASRPoolError as exc:
       status = (exc.details or {}).get("http_status")
       transient = exc.retryable is True or status in {408, 429, 500, 502, 503, 504}
-      if not transient or attempt == attempts:
+      if not transient:
         raise RuntimeError(f"SRT download failed ({exc.code})") from exc
+      if attempt == attempts:
+        raise RetryableSrtDownloadError(exc.code) from exc
       time.sleep(min(delay, _retry_max_delay_s()))
       delay *= 2
   raise RuntimeError("No SRT download attempts configured")
