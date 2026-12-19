@@ -54,6 +54,7 @@ class PendingWorkerJob:
   eta_hints: list[str] = field(default_factory=list)
   wx_t0_mono: float = 0.0
   asr_stage: str = ""
+  missing_status_polls: int = 0
   progress_start_phase: Any = _noop
   progress_finish_phase: Any = _noop
   progress_heartbeat: Any = _noop

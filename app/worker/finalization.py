@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from app.config import get_str
 from app.queue.fs import finish_job
@@ -28,6 +30,39 @@ def _record_phase_timing(*, pending: Any, name: str, elapsed_s: float) -> None:
   pending.timing_rows.append((name, safe_elapsed))
   if pending.features.get("write_timings_text", False):
     _write_status(pending.job.status_path, timings_text=_format_timings_text(pending.timing_rows))
+
+
+def _remove_download_dir(directory: Path) -> None:
+  for name in ("result.srt.tmp", "result.srt"):
+    (directory / name).unlink(missing_ok=True)
+  directory.rmdir()
+
+
+def cleanup_interrupted_downloads(job_dir: Path) -> None:
+  if job_dir.is_symlink():
+    raise RuntimeError("Cannot recover a symlinked worker job")
+  for directory in job_dir.iterdir():
+    if not re.fullmatch(r"\.asr-download-[0-9a-f]{32}", directory.name):
+      continue
+    if directory.is_symlink() or not directory.is_dir():
+      continue
+    if any(entry.name not in {"result.srt", "result.srt.tmp"} for entry in directory.iterdir()):
+      continue
+    _remove_download_dir(directory)
+
+
+def _download_srt(job_dir: Path, request_id: str, destination: Path) -> Path:
+  # The API client writes a .tmp next to its target. Keep both in worker-owned scratch.
+  scratch = job_dir / f".asr-download-{uuid4().hex}"
+  scratch.mkdir(mode=0o700)
+  try:
+    staged = scratch / "result.srt"
+    download_remote_request_srt_to_path(request_id=request_id, dst_path=staged, allow_empty=True)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staged.replace(destination)
+    return destination
+  finally:
+    _remove_download_dir(scratch)
 
 
 def finalize_job_terminal(
@@ -70,11 +105,7 @@ def finalize_job_terminal(
     if pending.srt_output_path is None:
       raise RuntimeError("Missing outputs.srt_relpath while download_srt=true")
     try:
-      srt_path = download_remote_request_srt_to_path(
-        request_id=str(pending.request_id or ""),
-        dst_path=pending.srt_output_path,
-        allow_empty=True,
-      )
+      srt_path = _download_srt(job.dir, pending.request_id, pending.srt_output_path)
     except Exception as e:
       raise RuntimeError(f"Failed to fetch SRT artifact from ASR pool: {e!r}") from e
 

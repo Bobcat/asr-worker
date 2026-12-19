@@ -8,11 +8,11 @@ from typing import Any
 
 from app.ops.server import OpsSnapshotStore, WorkerOpsServer
 from app.queue.fs import QueueRoot
-from app.remote.asr_bridge import fetch_remote_pending_status, stream_remote_completions_forever
+from app.remote.asr_bridge import stream_remote_completions_forever
 from app.worker.coordination.events import WorkerEventBus, WorkerEventType
 from app.worker.coordination.inbox import start_inbox_watcher
 from app.worker.coordination.ops import WorkerOpsWindows, build_ops_snapshot, record_window_event
-from app.worker.finalization import finalize_job_error, finalize_job_terminal
+from app.worker.finalization import cleanup_interrupted_downloads, finalize_job_error, finalize_job_terminal
 from app.worker.pending import poll_pending_jobs
 from app.worker.runtime import PendingWorkerJob, _worker_status_owner
 from app.worker.status.io import _utc_iso, _write_status
@@ -156,6 +156,7 @@ def _recover_running_jobs_to_inbox(*, queue_root: QueueRoot) -> int:
       )
       continue
     try:
+      cleanup_interrupted_downloads(job_dir)
       _write_status(
         job_dir / "status.json",
         state="queued",
@@ -228,56 +229,6 @@ def _handle_completion_event(
     finalize_job_error(pending=pending_job, exc=e)
     print(f"Error {pending_job.job.job_id}: {e!r}")
   return True
-
-
-def _completion_feed_reset_error(*, old_feed_id: str, new_feed_id: str) -> str:
-  old_short = (str(old_feed_id or "").strip() or "unknown")[:12]
-  new_short = (str(new_feed_id or "").strip() or "unknown")[:12]
-  return (
-    "ASR pool completion feed reset detected "
-    f"(old_feed_id={old_short}, new_feed_id={new_short}); "
-    "in-flight jobs before the restart are not recovered in v3."
-  )
-
-
-def _pending_request_ids_still_visible(*, consumer_id: str, request_ids: list[str]) -> set[str]:
-  rows = fetch_remote_pending_status(
-    consumer_id=consumer_id,
-    request_ids=list(request_ids or []),
-    limit=200,
-  )
-  keep_request_ids: set[str] = set()
-  for row in rows:
-    rid = str(row.get("request_id") or "").strip()
-    if rid:
-      keep_request_ids.add(rid)
-  return keep_request_ids
-
-
-def _fail_pending_due_to_feed_reset(
-  *,
-  pending: dict[str, PendingWorkerJob],
-  consumer_id: str,
-  old_feed_id: str,
-  new_feed_id: str,
-) -> None:
-  if not pending:
-    return
-  err_msg = _completion_feed_reset_error(old_feed_id=old_feed_id, new_feed_id=new_feed_id)
-  keep_request_ids = _pending_request_ids_still_visible(
-    consumer_id=consumer_id,
-    request_ids=list(pending.keys()),
-  )
-  failed_request_ids: list[str] = [str(rid) for rid in pending.keys() if str(rid) not in keep_request_ids]
-  for request_id in failed_request_ids:
-    pending_job = pending.pop(request_id, None)
-    if pending_job is None:
-      continue
-    finalize_job_error(
-      pending=pending_job,
-      exc=RuntimeError(f"ASR_POOL_FEED_RESET: {err_msg}"),
-    )
-    print(f"Error {pending_job.job.job_id}: {err_msg}")
 
 
 def _completion_stream_worker_loop(
@@ -374,12 +325,8 @@ def run_worker_loop(cfg: WorkerCoordinatorConfig) -> int:
           record_window_event(windows.feed_resets_ts, time.monotonic(), window_s=cfg.ops_window_s)
           old_feed_id = str((ev.payload or {}).get("old_feed_id") or "").strip()
           new_feed_id = str((ev.payload or {}).get("new_feed_id") or "").strip()
-          _fail_pending_due_to_feed_reset(
-            pending=pending,
-            consumer_id=cfg.consumer_id,
-            old_feed_id=old_feed_id,
-            new_feed_id=new_feed_id,
-          )
+          # Reconcile against the current pool. A failed poll cannot prove a job is lost.
+          poll_state["last_pending_status_poll_mono"] = 0.0
           did_work = True
           inbox_dirty = True
           print(
@@ -405,11 +352,17 @@ def run_worker_loop(cfg: WorkerCoordinatorConfig) -> int:
           continue
 
       if pending:
-        poll_pending_jobs(
+        recovered = poll_pending_jobs(
           consumer_id=cfg.consumer_id,
           pending=pending,
           poll_state=poll_state,
         )
+        for event in recovered:
+          if _handle_completion_event(
+            event=event, pending=pending, counters=counters, windows=windows, window_s=cfg.ops_window_s,
+          ):
+            did_work = True
+            inbox_dirty = True
 
       if inbox_dirty:
         counters.scheduler_refill_cycles += 1
