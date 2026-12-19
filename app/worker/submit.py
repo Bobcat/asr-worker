@@ -74,6 +74,8 @@ def _prepare_worker_job_for_submit(
     relpath=input_cfg.get("audio_relpath"),
     field_name="input.audio_relpath",
   )
+  if pending.srt_output_path in {asr_input_path, job.job_path, job.status_path, job.log_path}:
+    raise RuntimeError("SRT output conflicts with a job file")
   if not asr_input_path.exists():
     raise RuntimeError(f"ASR input missing before submit: {asr_input_path}")
 
@@ -118,7 +120,7 @@ def _prepare_worker_job_for_submit(
   try:
     _append_log(
       job.log_path,
-      f"[{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}] WORKER submit job_cfg={json.dumps(job_cfg, ensure_ascii=False)}",
+      f"[{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}] WORKER submit",
     )
   except Exception:
     pass
@@ -198,6 +200,9 @@ def handle_submit_result(*, payload: dict[str, Any], pending: dict[str, PendingW
     finalize_job_error(pending=pending_job, exc=RuntimeError("Invalid submit result payload: missing request_id"))
     print(f"Error {pending_job.job.job_id}: invalid_submit_result missing_request_id")
     return True
+  if request_id in pending:
+    finalize_job_error(pending=pending_job, exc=RuntimeError("Duplicate pending ASR request ID"))
+    return True
   pending_job.request_id = request_id
 
   submit_lifecycle = dict(submit.get("submit_lifecycle") or {})
@@ -205,8 +210,10 @@ def handle_submit_result(*, payload: dict[str, Any], pending: dict[str, PendingW
   if lifecycle_state in {"completed", "failed", "cancelled"}:
     submit_lifecycle.setdefault("request_id", request_id)
     try:
-      finalize_job_terminal(pending=pending_job, event=submit_lifecycle)
-      print(f"Done {pending_job.job.job_id} state={lifecycle_state}")
+      if finalize_job_terminal(pending=pending_job, event=submit_lifecycle):
+        print(f"Done {pending_job.job.job_id} state={lifecycle_state}")
+      else:
+        pending[request_id] = pending_job
     except Exception as e:
       finalize_job_error(pending=pending_job, exc=e)
       print(f"Error {pending_job.job.job_id}: {e!r}")

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 import threading
+import time
 
 from asr_pool_api import (
   ASRAudioFile,
@@ -274,7 +275,7 @@ def fetch_remote_pending_status(
   consumer_id: str,
   request_ids: list[str],
   limit: int = 200,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
   try:
     rows = _client().get_request_statuses(
       consumer_id=consumer_id,
@@ -282,8 +283,13 @@ def fetch_remote_pending_status(
       limit=limit,
     )
   except ASRPoolError:
-    return []
+    # No observation. An empty successful response has a different meaning.
+    return None
   return [row.to_dict() for row in rows]
+
+
+class RetryableSrtDownloadError(RuntimeError):
+  """The next successful pool status poll can retry this download."""
 
 
 def download_remote_request_srt_to_path(
@@ -292,14 +298,22 @@ def download_remote_request_srt_to_path(
   dst_path: Path,
   allow_empty: bool = False,
 ) -> Path:
-  try:
-    return _client().download_srt(
-      request_id=request_id,
-      dst_path=dst_path,
-      allow_empty=allow_empty,
-    )
-  except ASRPoolError as e:
-    raise RuntimeError(f"{e.code}: {e.message}") from e
+  client = _client()
+  attempts = _retry_attempts()
+  delay = _retry_base_delay_s()
+  for attempt in range(1, attempts + 1):
+    try:
+      return client.download_srt(request_id=request_id, dst_path=dst_path, allow_empty=allow_empty)
+    except ASRPoolError as exc:
+      status = (exc.details or {}).get("http_status")
+      transient = exc.retryable is True or status in {408, 429, 500, 502, 503, 504}
+      if not transient:
+        raise RuntimeError(f"SRT download failed ({exc.code})") from exc
+      if attempt == attempts:
+        raise RetryableSrtDownloadError(exc.code) from exc
+      time.sleep(min(delay, _retry_max_delay_s()))
+      delay *= 2
+  raise RuntimeError("No SRT download attempts configured")
 
 
 def _completion_event_payload(event: ASRCompletionEvent) -> dict[str, Any]:
